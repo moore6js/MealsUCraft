@@ -33,21 +33,24 @@ function App() {
   const [selectedQuantities, setSelectedQuantities] = useState({});
   const [createdMeals, setCreatedMeals] = useState([]);
   const [mealName, setMealName] = useState("");
+  const [mealPeriod, setMealPeriod] = useState("lunch");
+  const [collapsedDiningHalls, setCollapsedDiningHalls] = useState({});
   const [isLoading, setIsLoading] = useState(true);
+  const [isMenuLoading, setIsMenuLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [deletingMealId, setDeletingMealId] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  // Load the available foods and saved meals together when the page first opens.
+  // Load today's lunch menu and saved meals together when the page first opens.
   useEffect(() => {
     const loadPageData = async () => {
       try {
-        // Fetch both lists concurrently so the page can render once both are ready.
-        const [foods, meals] = await Promise.all([
-          requestJson("/api/food-items"),
+        const [menu, meals] = await Promise.all([
+          requestJson("/api/menu/availability?meal_period=lunch"),
           requestJson("/api/meals")
         ]);
-        setFoodItems(foods);
+        setFoodItems(menu);
         setCreatedMeals(meals);
       } catch (requestError) {
         setError(requestError.message || "Unable to load food and meal data.");
@@ -59,13 +62,38 @@ function App() {
     loadPageData();
   }, []);
 
-  // Resolve selected IDs to full food records for the current-meal display.
-  const selectedFoodItems = useMemo(() => foodItems
+  const uniqueFoodItems = useMemo(() => [...new Map(
+    foodItems.map((foodItem) => [foodItem.food_item_id, foodItem])
+  ).values()], [foodItems]);
+
+  const diningHallGroups = useMemo(() => {
+    const groups = new Map();
+    for (const foodItem of foodItems) {
+      if (!groups.has(foodItem.dining_hall_id)) {
+        groups.set(foodItem.dining_hall_id, {
+          diningHallId: foodItem.dining_hall_id,
+          name: foodItem.dining_hall_name,
+          foodItems: []
+        });
+      }
+      groups.get(foodItem.dining_hall_id).foodItems.push(foodItem);
+    }
+
+    return [...groups.values()]
+      .map((group) => ({
+        ...group,
+        foodItems: group.foodItems.sort((a, b) => a.name.localeCompare(b.name))
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [foodItems]);
+
+  // Resolve selected IDs to unique food records even when offered at multiple halls.
+  const selectedFoodItems = useMemo(() => uniqueFoodItems
     .filter((foodItem) => selectedQuantities[foodItem.food_item_id])
     .map((foodItem) => ({
       ...foodItem,
       quantity: selectedQuantities[foodItem.food_item_id]
-    })), [foodItems, selectedQuantities]);
+    })), [uniqueFoodItems, selectedQuantities]);
 
   // Derive totals from the selected records so they stay in sync as quantities change.
   const currentNutrition = useMemo(() => selectedFoodItems.reduce((totals, foodItem) => {
@@ -91,7 +119,46 @@ function App() {
     setError("");
   };
 
-  // Save the selected IDs, quantities, and optional name; the server recalculates totals.
+  const toggleDiningHall = (diningHallId) => {
+    setCollapsedDiningHalls((current) => ({
+      ...current,
+      [diningHallId]: !current[diningHallId]
+    }));
+  };
+
+  const changeMealPeriod = async (event) => {
+    const nextMealPeriod = event.target.value;
+    if (nextMealPeriod === mealPeriod || isMenuLoading) return;
+
+    const previousMealPeriod = mealPeriod;
+    setMealPeriod(nextMealPeriod);
+    setIsMenuLoading(true);
+    setError("");
+    setNotice("");
+    try {
+      const menu = await requestJson(
+        `/api/menu/availability?meal_period=${encodeURIComponent(nextMealPeriod)}`
+      );
+      const availableIds = new Set(menu.map((foodItem) => foodItem.food_item_id));
+      const removedCount = Object.keys(selectedQuantities)
+        .filter((foodItemId) => !availableIds.has(Number(foodItemId))).length;
+
+      setFoodItems(menu);
+      setSelectedQuantities((current) => Object.fromEntries(
+        Object.entries(current).filter(([foodItemId]) => availableIds.has(Number(foodItemId)))
+      ));
+      if (removedCount > 0) {
+        setNotice(`Removed ${removedCount} item${removedCount === 1 ? "" : "s"} not available for ${nextMealPeriod}.`);
+      }
+    } catch (requestError) {
+      setMealPeriod(previousMealPeriod);
+      setError(requestError.message || `Unable to load the ${nextMealPeriod} menu.`);
+    } finally {
+      setIsMenuLoading(false);
+    }
+  };
+
+  // Save the selection and meal period; the server recalculates totals and availability.
   const createMeal = async () => {
     if (selectedFoodItems.length === 0 || isSaving) return;
 
@@ -99,31 +166,56 @@ function App() {
     setError("");
     setNotice("");
     try {
-      await requestJson("/api/meals", {
+      const createdMeal = await requestJson("/api/meals", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mealName,
+          mealPeriod,
           foodItems: selectedFoodItems.map(({ food_item_id, quantity }) => ({
             food_item_id,
             quantity
           }))
         })
       });
-      // Start a fresh meal and reload the server-ordered saved-meal list.
+
+      setCreatedMeals((currentMeals) => [
+        {
+          ...createdMeal,
+          food_items: selectedFoodItems.map(({ food_item_id, name, quantity }) => ({
+            food_item_id,
+            name,
+            quantity
+          }))
+        },
+        ...currentMeals.filter((meal) => meal.meal_id !== createdMeal.meal_id)
+      ]);
+
+      // Start a fresh meal after adding the saved meal to the list immediately.
       setSelectedQuantities({});
       setMealName("");
       setNotice("Meal created.");
-
-      try {
-        setCreatedMeals(await requestJson("/api/meals"));
-      } catch {
-        setNotice("Meal created, but the created-meals list could not be refreshed.");
-      }
     } catch (requestError) {
       setError(requestError.message || "Unable to create the meal.");
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const deleteMeal = async (meal) => {
+    if (deletingMealId !== null || !window.confirm(`Delete "${meal.meal_name}"?`)) return;
+
+    setDeletingMealId(meal.meal_id);
+    setError("");
+    setNotice("");
+    try {
+      await requestJson(`/api/meals/${meal.meal_id}`, { method: "DELETE" });
+      setCreatedMeals((currentMeals) => currentMeals.filter((item) => item.meal_id !== meal.meal_id));
+      setNotice("Meal deleted.");
+    } catch (requestError) {
+      setError(requestError.message || "Unable to delete the meal.");
+    } finally {
+      setDeletingMealId(null);
     }
   };
 
@@ -140,43 +232,83 @@ function App() {
       ) : (
         <div className="demo-layout">
           <section className="panel food-panel" aria-labelledby="food-heading">
-            <div className="section-heading">
+            <div className="section-heading food-section-heading">
               <div>
-                <p className="eyebrow">Available now</p>
+                <p className="eyebrow">Today's menu</p>
                 <h2 id="food-heading">Food items</h2>
               </div>
-              <span className="item-count">{foodItems.length} items</span>
+              <div className="food-menu-controls">
+                <label htmlFor="meal-period">Meal time</label>
+                <select
+                  id="meal-period"
+                  value={mealPeriod}
+                  onChange={changeMealPeriod}
+                  disabled={isMenuLoading}
+                >
+                  <option value="lunch">Lunch</option>
+                  <option value="dinner">Dinner</option>
+                </select>
+                <span className="item-count">{uniqueFoodItems.length} items</span>
+              </div>
             </div>
-            {foodItems.length === 0 ? (
-              <p className="empty-message">No food items are available yet.</p>
+            {isMenuLoading ? (
+              <p className="loading-message" role="status">Loading {mealPeriod} menu…</p>
+            ) : diningHallGroups.length === 0 ? (
+              <p className="empty-message">No food items are available for {mealPeriod} today.</p>
             ) : (
               <div className="food-list">
-                {foodItems.map((foodItem) => (
-                  <article className="food-card" key={foodItem.food_item_id}>
-                    <div className="food-card-heading">
-                      <div>
-                        <h3>{foodItem.name}</h3>
-                        <p className="serving-size">Serving: {foodItem.serving_size || "Not specified"}</p>
-                      </div>
+                {diningHallGroups.map((group) => (
+                  <section className="dining-hall-group" key={group.diningHallId}>
+                    <div className="dining-hall-heading">
+                      <h3>{group.name}</h3>
                       <button
-                        className="button button-secondary"
+                        className="hall-toggle"
                         type="button"
-                        onClick={() => changeQuantity(foodItem.food_item_id, 1)}
+                        aria-expanded={!collapsedDiningHalls[group.diningHallId]}
+                        aria-controls={`dining-hall-food-${group.diningHallId}`}
+                        onClick={() => toggleDiningHall(group.diningHallId)}
                       >
-                        Add to meal
+                        {collapsedDiningHalls[group.diningHallId] ? "Show items +" : "Hide items −"}
                       </button>
                     </div>
-                    <NutritionSummary nutrition={{
-                      calories: foodItem.calories,
-                      protein: foodItem.protein_g,
-                      carbs: foodItem.carbs_g,
-                      fat: foodItem.fat_g
-                    }} />
-                    <div className="food-details">
-                      <p><strong>Allergens:</strong> {foodItem.allergen_info || "None listed"}</p>
-                      <p><strong>Dietary tags:</strong> {foodItem.dietary_tags || "None listed"}</p>
+                    <div
+                      className="dining-hall-food-list"
+                      id={`dining-hall-food-${group.diningHallId}`}
+                      hidden={Boolean(collapsedDiningHalls[group.diningHallId])}
+                    >
+                      {group.foodItems.map((foodItem) => (
+                        <article
+                          className="food-card"
+                          key={`${group.diningHallId}-${foodItem.food_item_id}`}
+                        >
+                          <div className="food-card-heading">
+                            <div>
+                              <h4>{foodItem.name}</h4>
+                              <p className="serving-size">Serving: {foodItem.serving_size || "Not specified"}</p>
+                            </div>
+                            <button
+                              className="button button-secondary"
+                              type="button"
+                              disabled={isMenuLoading}
+                              onClick={() => changeQuantity(foodItem.food_item_id, 1)}
+                            >
+                              Add to meal
+                            </button>
+                          </div>
+                          <NutritionSummary nutrition={{
+                            calories: foodItem.calories,
+                            protein: foodItem.protein_g,
+                            carbs: foodItem.carbs_g,
+                            fat: foodItem.fat_g
+                          }} />
+                          <div className="food-details">
+                            <p><strong>Allergens:</strong> {foodItem.allergen_info || "None listed"}</p>
+                            <p><strong>Dietary tags:</strong> {foodItem.dietary_tags || "None listed"}</p>
+                          </div>
+                        </article>
+                      ))}
                     </div>
-                  </article>
+                  </section>
                 ))}
               </div>
             )}
@@ -220,12 +352,14 @@ function App() {
                         <button
                           type="button"
                           aria-label={`Remove one ${foodItem.name}`}
+                          disabled={isMenuLoading}
                           onClick={() => changeQuantity(foodItem.food_item_id, -1)}
                         >−</button>
                         <span>{foodItem.quantity}</span>
                         <button
                           type="button"
                           aria-label={`Add one ${foodItem.name}`}
+                          disabled={isMenuLoading}
                           onClick={() => changeQuantity(foodItem.food_item_id, 1)}
                         >+</button>
                       </div>
@@ -241,7 +375,7 @@ function App() {
               <button
                 className="button button-primary create-button"
                 type="button"
-                disabled={selectedFoodItems.length === 0 || isSaving}
+                disabled={selectedFoodItems.length === 0 || isSaving || isMenuLoading}
                 onClick={createMeal}
               >
                 {isSaving ? "Creating meal…" : "Create meal"}
@@ -262,11 +396,28 @@ function App() {
                 <div className="created-meal-list">
                   {createdMeals.map((meal) => (
                     <article className="created-meal" key={meal.meal_id}>
-                      <h3>{meal.meal_name}</h3>
+                      <div className="created-meal-heading">
+                        <h3>{meal.meal_name}</h3>
+                        <button
+                          className="button button-danger"
+                          type="button"
+                          disabled={deletingMealId !== null}
+                          onClick={() => deleteMeal(meal)}
+                        >
+                          {deletingMealId === meal.meal_id ? "Deleting…" : "Delete"}
+                        </button>
+                      </div>
                       <p className="meal-food-names">
                         {meal.food_items?.length
                           ? meal.food_items.map((item) => `${item.name}${item.quantity > 1 ? ` × ${item.quantity}` : ""}`).join(", ")
                           : "No food items"}
+                      </p>
+                      <p className="meal-period-label">
+                        <strong>Meal time:</strong> {meal.meal_period === "dinner" ? "Dinner" : "Lunch"}
+                      </p>
+                      <p className="best-dining-hall">
+                        <strong>Best dining hall today:</strong>{" "}
+                        {meal.best_dining_hall_location || "No dining hall location available"}
                       </p>
                       <NutritionSummary nutrition={{
                         calories: meal.total_calories,

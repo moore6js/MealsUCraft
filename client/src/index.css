@@ -9,7 +9,7 @@
 
 body { margin: 0; }
 
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 
 button { cursor: pointer; }
 
@@ -81,7 +81,8 @@ button { cursor: pointer; }
 }
 
 .section-heading h2,
-.food-card h3,
+.dining-hall-group h3,
+.food-card h4,
 .created-meal h3,
 .current-totals h3 { margin: 0; }
 
@@ -97,6 +98,21 @@ button { cursor: pointer; }
 }
 
 .item-count { color: #8a9297; font-size: 0.72rem; }
+
+.food-section-heading { align-items: end; }
+
+.food-menu-controls { display: grid; gap: 4px; }
+
+.food-menu-controls label { color: #646d73; font-size: 0.68rem; font-weight: 700; }
+
+.food-menu-controls select {
+  min-width: 100px;
+  padding: 7px 9px;
+  border: 1px solid #d6dcdf;
+  border-radius: 7px;
+  color: #343a40;
+  background: #fff;
+}
 
 .meal-name-field { display: grid; gap: 6px; margin-bottom: 12px; }
 
@@ -124,6 +140,19 @@ button { cursor: pointer; }
 
 .food-list { grid-template-rows: none; }
 
+.dining-hall-group { display: grid; min-width: 0; gap: 8px; }
+
+.dining-hall-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 5px; border-bottom: 1px solid #edf0f1; }
+
+.dining-hall-heading h3 { font-size: 0.95rem; }
+
+.hall-toggle { flex: 0 0 auto; padding: 5px 8px; border: 0; border-radius: 6px; color: #ed3f50; background: #fff1f3; font-size: 0.68rem; font-weight: 750; }
+
+.hall-toggle:hover { background: #ffe2e6; }
+
+.dining-hall-food-list { display: grid; gap: 8px; }
+.dining-hall-food-list[hidden] { display: none; }
+
 .food-card,
 .created-meal {
   min-height: 0;
@@ -137,8 +166,9 @@ button { cursor: pointer; }
 .food-card:hover { border-color: #f09aa4; box-shadow: 0 3px 12px rgb(237 63 80 / 8%); }
 
 .food-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.created-meal-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
-.food-card h3,
+.food-card h4,
 .created-meal h3 { font-size: 0.88rem; }
 
 .food-card p,
@@ -146,6 +176,8 @@ button { cursor: pointer; }
 
 .serving-size,
 .selected-calories { display: block; color: #8a9297; font-size: 0.7rem; }
+
+.best-dining-hall { color: #697277; font-size: 0.74rem; }
 
 .nutrition-summary {
   display: grid;
@@ -189,6 +221,8 @@ button { cursor: pointer; }
 .button { padding: 9px 13px; }
 .button-secondary { color: #ed3f50; background: #fff1f3; }
 .button-secondary:hover { background: #ffe2e6; }
+.button-danger { color: #a92c3c; background: #fff0f2; }
+.button-danger:hover:not(:disabled) { background: #ffe1e5; }
 .button-primary { width: 100%; color: #fff; background: #ed3f50; }
 .button-primary:hover:not(:disabled) { background: #d93042; }
 .button:disabled { cursor: not-allowed; opacity: 0.45; }
