@@ -99,10 +99,41 @@ app.get("/api/meals", (_request, response) => {
   `);
 });
 
+/** Deletes the specified meal and its associated meal items. */
+app.delete("/api/meals/:mealId", async (request, response) => {
+  const mealId = parsePositiveId(request.params.mealId);
+  if (mealId === null) {
+    return response.status(400).json({ message: "mealId must be a positive integer." });
+  }
+
+  try {
+    const result = await pool.query(
+      "DELETE FROM public.meals WHERE meal_id = $1 RETURNING meal_id",
+      [mealId]
+    );
+    if (result.rowCount === 0) {
+      return response.status(404).json({ message: "Meal not found." });
+    }
+    return response.json({ message: "Meal deleted.", meal_id: result.rows[0].meal_id });
+  } catch (error) {
+    console.error("Meal deletion failed:", error);
+    return response.status(500).json({ message: "Meal deletion failed." });
+  }
+});
+
 /** Creates a meal for the demo user, deriving its nutrition from the selected database foods. */
 app.post("/api/meals", async (request, response) => {
   const demoUserId = 2;
-  const { foodItems, mealName: requestedMealName } = request.body ?? {};
+  const {
+    foodItems,
+    mealName: requestedMealName,
+    mealPeriod: requestedMealPeriod
+  } = request.body ?? {};
+  const mealPeriod = requestedMealPeriod ?? "lunch";
+
+  if (mealPeriod !== "lunch" && mealPeriod !== "dinner") {
+    return response.status(400).json({ message: "mealPeriod must be lunch or dinner." });
+  }
 
   // Trim the optional name; an empty value will use the generated meal ID as its default.
   if (requestedMealName !== undefined && typeof requestedMealName !== "string") {
@@ -155,6 +186,21 @@ app.post("/api/meals", async (request, response) => {
       return response.status(400).json({ message: "One or more food items do not exist." });
     }
 
+    const availableFoodResult = await client.query(`
+      SELECT COUNT(DISTINCT food_item_id) AS available_count
+      FROM public.menu_availability
+      WHERE food_item_id = ANY($1::int[])
+        AND available_date = CURRENT_DATE
+        AND meal_period = $2
+        AND is_available = TRUE
+    `, [foodItemIds, mealPeriod]);
+    if (Number(availableFoodResult.rows[0].available_count) !== foodItemIds.length) {
+      await client.query("ROLLBACK");
+      return response.status(400).json({
+        message: "One or more selected food items are not available for this meal period."
+      });
+    }
+
     const totals = foodResult.rows.reduce((sum, foodItem) => {
       const quantity = quantitiesByFoodId.get(foodItem.food_item_id);
       sum.calories += Number(foodItem.calories ?? 0) * quantity;
@@ -167,16 +213,17 @@ app.post("/api/meals", async (request, response) => {
     // Insert first to obtain the generated ID, then apply either the custom or default name.
     const mealResult = await client.query(`
       INSERT INTO public.meals (
-        user_id, meal_name, total_calories, total_protein, total_carbs, total_fat
+        user_id, meal_name, total_calories, total_protein, total_carbs, total_fat, meal_period
       )
-      VALUES ($1, 'Meal', $2, $3, $4, $5)
+      VALUES ($1, 'Meal', $2, $3, $4, $5, $6)
       RETURNING meal_id
     `, [
       demoUserId,
       totals.calories,
       totals.protein.toFixed(2),
       totals.carbs.toFixed(2),
-      totals.fat.toFixed(2)
+      totals.fat.toFixed(2),
+      mealPeriod
     ]);
     const mealId = mealResult.rows[0].meal_id;
     const mealName = trimmedMealName || `Meal ${mealId}`;
@@ -194,15 +241,51 @@ app.post("/api/meals", async (request, response) => {
       );
     }
 
+    const bestHallResult = await client.query(`
+      SELECT COALESCE(dining_hall.location, dining_hall.name) AS best_dining_hall_location
+      FROM public.dining_halls AS dining_hall
+      LEFT JOIN (
+        SELECT hall.dining_hall_id,
+          COUNT(DISTINCT meal_item.food_item_id)
+            FILTER (WHERE availability.availability_id IS NOT NULL) AS available_item_count,
+          COUNT(DISTINCT meal_item.food_item_id) AS total_item_count
+        FROM public.meal_items AS meal_item
+        CROSS JOIN public.dining_halls AS hall
+        LEFT JOIN public.menu_availability AS availability
+          ON availability.dining_hall_id = hall.dining_hall_id
+          AND availability.food_item_id = meal_item.food_item_id
+          AND availability.available_date = CURRENT_DATE
+          AND availability.meal_period = $2
+          AND availability.is_available = TRUE
+        WHERE meal_item.meal_id = $1
+        GROUP BY hall.dining_hall_id
+      ) AS hall_score
+        ON hall_score.dining_hall_id = dining_hall.dining_hall_id
+      WHERE COALESCE(hall_score.available_item_count, 0) > 0
+      ORDER BY hall_score.available_item_count::numeric
+          / NULLIF(hall_score.total_item_count, 0) DESC,
+        hall_score.available_item_count DESC,
+        dining_hall.name, dining_hall.dining_hall_id
+      LIMIT 1
+    `, [mealId, mealPeriod]);
+    const bestDiningHallLocation = bestHallResult.rows[0]?.best_dining_hall_location ?? null;
+
+    await client.query(
+      "UPDATE public.meals SET best_dining_hall_location = $1 WHERE meal_id = $2",
+      [bestDiningHallLocation, mealId]
+    );
+
     await client.query("COMMIT");
     return response.status(201).json({
       meal_id: mealId,
       meal_name: mealName,
       user_id: demoUserId,
+      meal_period: mealPeriod,
       total_calories: totals.calories,
       total_protein: Number(totals.protein.toFixed(2)),
       total_carbs: Number(totals.carbs.toFixed(2)),
       total_fat: Number(totals.fat.toFixed(2)),
+      best_dining_hall_location: bestDiningHallLocation,
       food_items: foodResult.rows.map((foodItem) => ({
         food_item_id: foodItem.food_item_id,
         quantity: quantitiesByFoodId.get(foodItem.food_item_id)
@@ -260,6 +343,32 @@ app.get("/api/food-items/availability", (request, response) => {
       AND ($2::text IS NULL OR availability.meal_period = $2)
     ORDER BY food_item.food_item_id
   `, [date ?? null, mealPeriod ?? null]);
+});
+
+/** Returns the selected meal period's food offerings with their dining hall. */
+app.get("/api/menu/availability", (request, response) => {
+  const { date, meal_period: mealPeriod } = request.query;
+  if (date !== undefined && !isValidDate(date)) {
+    return response.status(400).json({ message: "date must be a valid YYYY-MM-DD date." });
+  }
+  if (mealPeriod !== "lunch" && mealPeriod !== "dinner") {
+    return response.status(400).json({ message: "meal_period must be lunch or dinner." });
+  }
+
+  return respondWithRows(response, `
+    SELECT DISTINCT food_item.*,
+      dining_hall.dining_hall_id,
+      dining_hall.name AS dining_hall_name
+    FROM public.menu_availability AS availability
+    JOIN public.dining_halls AS dining_hall
+      ON dining_hall.dining_hall_id = availability.dining_hall_id
+    JOIN public.food_items AS food_item
+      ON food_item.food_item_id = availability.food_item_id
+    WHERE availability.is_available = TRUE
+      AND availability.available_date = COALESCE($1::date, CURRENT_DATE)
+      AND availability.meal_period = $2
+    ORDER BY dining_hall.name, food_item.name, food_item.food_item_id
+  `, [date ?? null, mealPeriod]);
 });
 
 /**
